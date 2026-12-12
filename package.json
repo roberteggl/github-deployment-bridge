@@ -9,7 +9,7 @@
     "preview": "rspress preview"
   },
   "devDependencies": {
-    "@rspress/core": "2.1.4",
+    "@rspress/core": "2.2.0",
     "@types/node": "26.6.11",
     "rspress-plugin-mermaid": "2.0.0",
     "typescript": "7.0.2"
