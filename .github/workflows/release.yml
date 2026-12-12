@@ -53,12 +53,13 @@ jobs:
         with:
           version: v2.16.0 # golangci-lint
 
+      # Use the CLI here: govulncheck-action always runs setup-go, which
+      # conflicts with the cached module tree from the earlier Set up Go step
+      # (tar: Cannot open: File exists).
       - name: govulncheck
-        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
-        with:
-          go-version-file: go.mod
-          go-package: ./...
-          repo-checkout: false
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
 
       - name: Test
         run: go test ./... -race -count=1
