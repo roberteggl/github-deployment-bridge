@@ -70,49 +70,44 @@ func (f *WorkloadFinder) ImagesFromInventory(ctx context.Context, ids []string) 
 			continue
 		}
 
-		switch kind {
-		case "Deployment", "StatefulSet", "DaemonSet":
-			imgs, err := f.imagesFromWorkload(ctx, ns, name, kind)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return nil, err
-			}
-			for _, img := range imgs {
-				key := img.Kind + "/" + img.Namespace + "/" + img.Name + "/" + img.Image
-				if _, ok := seen[key]; ok {
-					continue
-				}
-				seen[key] = struct{}{}
-				images = append(images, img)
-			}
-		case "ReplicaSet":
-			if group != "apps" {
+		imgs, err := f.imagesForInventoryEntry(ctx, ns, name, group, kind)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
 				continue
 			}
-			imgs, err := f.imagesFromReplicaSet(ctx, ns, name)
-			if err != nil {
-				if apierrors.IsNotFound(err) {
-					continue
-				}
-				return nil, err
-			}
-			for _, img := range imgs {
-				key := img.Kind + "/" + img.Namespace + "/" + img.Name + "/" + img.Image
-				if _, ok := seen[key]; ok {
-					continue
-				}
-				seen[key] = struct{}{}
-				images = append(images, img)
-			}
-		default:
-			// Ignore Jobs, CronJobs, and other kinds.
-			continue
+			return nil, err
 		}
+		images = appendUniqueImages(images, seen, imgs)
 	}
 
 	return images, nil
+}
+
+func (f *WorkloadFinder) imagesForInventoryEntry(ctx context.Context, ns, name, group, kind string) ([]deployment.WorkloadImage, error) {
+	switch kind {
+	case "Deployment", "StatefulSet", "DaemonSet":
+		return f.imagesFromWorkload(ctx, ns, name, kind)
+	case "ReplicaSet":
+		if group != "apps" {
+			return nil, nil
+		}
+		return f.imagesFromReplicaSet(ctx, ns, name)
+	default:
+		// Ignore Jobs, CronJobs, and other kinds.
+		return nil, nil
+	}
+}
+
+func appendUniqueImages(dst []deployment.WorkloadImage, seen map[string]struct{}, imgs []deployment.WorkloadImage) []deployment.WorkloadImage {
+	for _, img := range imgs {
+		key := img.Kind + "/" + img.Namespace + "/" + img.Name + "/" + img.Image
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		dst = append(dst, img)
+	}
+	return dst
 }
 
 func (f *WorkloadFinder) imagesFromWorkload(ctx context.Context, namespace, name, kind string) ([]deployment.WorkloadImage, error) {
@@ -129,13 +124,34 @@ func (f *WorkloadFinder) imagesFromWorkload(ctx context.Context, namespace, name
 	}
 
 	annotations := mergeWorkloadAnnotations(obj)
-
-	containers, found, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "containers")
+	out, found, err := imagesFromContainerSlice(obj, namespace, name, kind, annotations, "containers")
 	if err != nil {
-		return nil, fmt.Errorf("read containers for %s/%s: %w", kind, name, err)
+		return nil, err
 	}
 	if !found {
 		return nil, nil
+	}
+
+	// Include init containers as well - they may carry the application image.
+	initImgs, _, err := imagesFromContainerSlice(obj, namespace, name, kind, annotations, "initContainers")
+	if err != nil {
+		return nil, err
+	}
+	return append(out, initImgs...), nil
+}
+
+func imagesFromContainerSlice(
+	obj *unstructured.Unstructured,
+	namespace, name, kind string,
+	annotations map[string]string,
+	field string,
+) ([]deployment.WorkloadImage, bool, error) {
+	containers, found, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", field)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %s for %s/%s: %w", field, kind, name, err)
+	}
+	if !found {
+		return nil, false, nil
 	}
 
 	var out []deployment.WorkloadImage
@@ -156,33 +172,7 @@ func (f *WorkloadFinder) imagesFromWorkload(ctx context.Context, namespace, name
 			Annotations: annotations,
 		})
 	}
-
-	// Include init containers as well - they may carry the application image.
-	initContainers, found, err := unstructured.NestedSlice(obj.Object, "spec", "template", "spec", "initContainers")
-	if err != nil {
-		return nil, fmt.Errorf("read initContainers for %s/%s: %w", kind, name, err)
-	}
-	if found {
-		for _, c := range initContainers {
-			m, ok := c.(map[string]any)
-			if !ok {
-				continue
-			}
-			image, _, _ := unstructured.NestedString(m, "image")
-			if image == "" {
-				continue
-			}
-			out = append(out, deployment.WorkloadImage{
-				Namespace:   namespace,
-				Kind:        kind,
-				Name:        name,
-				Image:       image,
-				Annotations: annotations,
-			})
-		}
-	}
-
-	return out, nil
+	return out, true, nil
 }
 
 // mergeWorkloadAnnotations returns bridge annotations from the workload and its pod template.

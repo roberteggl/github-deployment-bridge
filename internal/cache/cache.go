@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"time"
 
-	_ "modernc.org/sqlite"
+	_ "modernc.org/sqlite" // register the pure-Go SQLite driver with database/sql
 )
 
 // Status values stored for reported deployments (GitHub Deployment states).

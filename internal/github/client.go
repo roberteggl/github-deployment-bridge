@@ -25,6 +25,9 @@ import (
 	"github.com/roberteggl/github-deployment-bridge/pkg/retry"
 )
 
+// GitHub Enterprise API path suffix (api.github.com has no /api/v3 prefix).
+const enterpriseAPIPath = "/api/v3"
+
 // DeploymentRequest describes a deployment to create.
 type DeploymentRequest struct {
 	Owner                 string
@@ -165,13 +168,13 @@ func enterpriseBaseURL(raw string) string {
 		return "https://api.github.com"
 	}
 	base := strings.TrimRight(raw, "/")
-	return strings.TrimSuffix(base, "/api/v3") + "/api/v3"
+	return strings.TrimSuffix(base, enterpriseAPIPath) + enterpriseAPIPath
 }
 
 func newGitHubClient(transport http.RoundTripper, baseURL string) (*github.Client, error) {
 	options := []github.ClientOptionsFunc{github.WithHTTPClient(&http.Client{Transport: transport, Timeout: 30 * time.Second})}
 	if baseURL != "https://api.github.com" {
-		root := strings.TrimSuffix(baseURL, "/api/v3")
+		root := strings.TrimSuffix(baseURL, enterpriseAPIPath)
 		options = append(options, github.WithEnterpriseURLs(root+"/", root+"/"))
 	}
 	client, err := github.NewClient(options...)
@@ -187,17 +190,29 @@ func (c *AppClient) clientForOwner(ctx context.Context, owner string, force bool
 		return c.client, nil
 	}
 	if !force {
-		entry, err := c.cache.GetInstallation(ctx, owner)
-		if err != nil {
-			c.metricResolution("failure")
-			return nil, err
-		}
-		if entry != nil && time.Since(entry.ResolvedAt) < c.cacheTTL {
-			c.metricResolution("cache_hit")
-			c.log.Debug("GitHub App installation cache hit", "owner", owner, "installation_id", entry.InstallationID)
-			return c.installationClient(entry.InstallationID)
+		if client, ok, err := c.cachedInstallationClient(ctx, owner); ok || err != nil {
+			return client, err
 		}
 	}
+	return c.resolveInstallationClient(ctx, owner)
+}
+
+func (c *AppClient) cachedInstallationClient(ctx context.Context, owner string) (*github.Client, bool, error) {
+	entry, err := c.cache.GetInstallation(ctx, owner)
+	if err != nil {
+		c.metricResolution("failure")
+		return nil, true, err
+	}
+	if entry == nil || time.Since(entry.ResolvedAt) >= c.cacheTTL {
+		return nil, false, nil
+	}
+	c.metricResolution("cache_hit")
+	c.log.Debug("GitHub App installation cache hit", "owner", owner, "installation_id", entry.InstallationID)
+	client, err := c.installationClient(entry.InstallationID)
+	return client, true, err
+}
+
+func (c *AppClient) resolveInstallationClient(ctx context.Context, owner string) (*github.Client, error) {
 	start := time.Now()
 	installations, resp, err := c.appsClient.Apps.ListInstallations(ctx, &github.ListOptions{PerPage: 100})
 	c.observe("list_installations", start, err, resp)
@@ -206,17 +221,8 @@ func (c *AppClient) clientForOwner(ctx context.Context, owner string, force bool
 		return nil, fmt.Errorf("list GitHub App installations: %w", err)
 	}
 	for {
-		for _, installation := range installations {
-			if strings.EqualFold(installation.GetAccount().GetLogin(), owner) {
-				entry := cache.InstallationEntry{Owner: owner, InstallationID: installation.GetID(), ResolvedAt: time.Now().UTC()}
-				if err := c.cache.PutInstallation(ctx, entry); err != nil {
-					c.metricResolution("failure")
-					return nil, err
-				}
-				c.metricResolution("resolved")
-				c.log.Info("resolved GitHub App installation", "owner", owner, "installation_id", entry.InstallationID)
-				return c.installationClient(entry.InstallationID)
-			}
+		if client, err := c.matchInstallation(ctx, owner, installations); client != nil || err != nil {
+			return client, err
 		}
 		if resp == nil || resp.NextPage == 0 {
 			break
@@ -231,6 +237,23 @@ func (c *AppClient) clientForOwner(ctx context.Context, owner string, force bool
 	}
 	c.metricResolution("failure")
 	return nil, retry.Permanent(fmt.Errorf("no GitHub App installation found for repository owner %q", owner))
+}
+
+func (c *AppClient) matchInstallation(ctx context.Context, owner string, installations []*github.Installation) (*github.Client, error) {
+	for _, installation := range installations {
+		if !strings.EqualFold(installation.GetAccount().GetLogin(), owner) {
+			continue
+		}
+		entry := cache.InstallationEntry{Owner: owner, InstallationID: installation.GetID(), ResolvedAt: time.Now().UTC()}
+		if err := c.cache.PutInstallation(ctx, entry); err != nil {
+			c.metricResolution("failure")
+			return nil, err
+		}
+		c.metricResolution("resolved")
+		c.log.Info("resolved GitHub App installation", "owner", owner, "installation_id", entry.InstallationID)
+		return c.installationClient(entry.InstallationID)
+	}
+	return nil, nil
 }
 
 func (c *AppClient) installationClient(id int64) (*github.Client, error) {

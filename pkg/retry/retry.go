@@ -94,11 +94,11 @@ func Do(ctx context.Context, cfg Config, fn func(context.Context) error) error {
 	return fmt.Errorf("retry exhausted after %d attempts: %w", cfg.MaxAttempts, lastErr)
 }
 
-func backoffWait(delay, max time.Duration) time.Duration {
+func backoffWait(delay, maxDelay time.Duration) time.Duration {
 	jitter := time.Duration(rand.Float64() * float64(delay) * 0.2)
 	wait := delay + jitter
-	if wait > max {
-		wait = max
+	if wait > maxDelay {
+		wait = maxDelay
 	}
 	return wait
 }

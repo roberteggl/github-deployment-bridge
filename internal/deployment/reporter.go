@@ -164,58 +164,79 @@ func (r *Reporter) Report(ctx context.Context, in ReportInput) error {
 		seen[dedupeKey] = struct{}{}
 
 		if err := r.reportImage(ctx, in, img); err != nil {
-			var skip *metadata.SkipError
-			if errors.As(err, &skip) {
-				// Opt-in skips are expected for most cluster workloads - stay quiet.
-				if strings.HasPrefix(skip.Reason, "auto-report") {
-					r.log.Debug("skipping workload",
-						"reason", skip.Reason,
-						"namespace", img.Namespace,
-						"source_namespace", in.Namespace,
-						"workload_kind", img.Kind,
-						"workload_name", img.Name,
-					)
-					continue
-				}
-				r.log.Info("skipping workload",
-					"reason", skip.Reason,
-					"cluster", r.cfg.ClusterName,
-					"namespace", img.Namespace,
-					"source_namespace", in.Namespace,
-					"source_kind", in.SourceKind,
-					"source_name", in.SourceName,
-					"workload_kind", img.Kind,
-					"workload_name", img.Name,
-					"image", image,
-				)
-				continue
-			}
-			if !retry.IsPermanent(err) || r.shouldLogPermanentWarn(img, image, err) {
-				r.log.Warn("failed to report deployment for image",
-					"error", err,
-					"cluster", r.cfg.ClusterName,
-					"namespace", img.Namespace,
-					"source_namespace", in.Namespace,
-					"source_kind", in.SourceKind,
-					"source_name", in.SourceName,
-					"workload_kind", img.Kind,
-					"workload_name", img.Name,
-					"image", image,
-				)
-			}
-			if retry.IsPermanent(err) {
-				// After a deployment exists, permanent bridge faults become error status.
-				if reportErr := r.tryReportError(ctx, in, img); reportErr != nil {
-					r.log.Warn("failed to emit error status", "error", reportErr)
+			if handled, next := r.handleReportImageError(ctx, in, img, image, err); handled {
+				if next != nil {
+					transient = next
 				}
 				continue
 			}
-			transient = err
-			continue
 		}
 		r.clearPermanentWarns(img, image)
 	}
 	return transient
+}
+
+// handleReportImageError logs skips/permanent failures and optionally emits an
+// error status. Returns handled=true when the caller should continue the loop,
+// and next as a transient error to propagate (if any).
+func (r *Reporter) handleReportImageError(
+	ctx context.Context,
+	in ReportInput,
+	img WorkloadImage,
+	image string,
+	err error,
+) (handled bool, next error) {
+	var skip *metadata.SkipError
+	if errors.As(err, &skip) {
+		r.logSkip(in, img, image, skip)
+		return true, nil
+	}
+	if !retry.IsPermanent(err) || r.shouldLogPermanentWarn(img, image, err) {
+		r.log.Warn("failed to report deployment for image",
+			"error", err,
+			"cluster", r.cfg.ClusterName,
+			"namespace", img.Namespace,
+			"source_namespace", in.Namespace,
+			"source_kind", in.SourceKind,
+			"source_name", in.SourceName,
+			"workload_kind", img.Kind,
+			"workload_name", img.Name,
+			"image", image,
+		)
+	}
+	if retry.IsPermanent(err) {
+		// After a deployment exists, permanent bridge faults become error status.
+		if reportErr := r.tryReportError(ctx, in, img); reportErr != nil {
+			r.log.Warn("failed to emit error status", "error", reportErr)
+		}
+		return true, nil
+	}
+	return true, err
+}
+
+func (r *Reporter) logSkip(in ReportInput, img WorkloadImage, image string, skip *metadata.SkipError) {
+	// Opt-in skips are expected for most cluster workloads - stay quiet.
+	if strings.HasPrefix(skip.Reason, "auto-report") {
+		r.log.Debug("skipping workload",
+			"reason", skip.Reason,
+			"namespace", img.Namespace,
+			"source_namespace", in.Namespace,
+			"workload_kind", img.Kind,
+			"workload_name", img.Name,
+		)
+		return
+	}
+	r.log.Info("skipping workload",
+		"reason", skip.Reason,
+		"cluster", r.cfg.ClusterName,
+		"namespace", img.Namespace,
+		"source_namespace", in.Namespace,
+		"source_kind", in.SourceKind,
+		"source_name", in.SourceName,
+		"workload_kind", img.Kind,
+		"workload_name", img.Name,
+		"image", image,
+	)
 }
 
 func (r *Reporter) reportImage(ctx context.Context, in ReportInput, img WorkloadImage) error {
@@ -321,7 +342,7 @@ func (r *Reporter) reportImage(ctx context.Context, in ReportInput, img Workload
 		}
 
 		r.observeStatusMetric(step)
-		r.logTransition(in, img, resolved, deploymentID, prev, step, in.Reason, start)
+		r.logTransition(in, img, resolved, deploymentID, prev, step, start)
 		prev = step
 
 		if step == PhaseSuccess {
@@ -337,11 +358,8 @@ func transitionSteps(from, to Phase) []Phase {
 	if from == to {
 		return nil
 	}
-	if !CanTransition(from, to) && (from != "" || to == "") {
-		// Allow multi-hop catch-up from empty or queued → terminal via intermediates.
-		if from != "" && from != PhaseQueued && from != PhaseInProgress {
-			return nil
-		}
+	if !canCatchUp(from, to) {
+		return nil
 	}
 
 	// Catch-up: no prior state and terminal desired → only terminal.
@@ -360,11 +378,7 @@ func transitionSteps(from, to Phase) []Phase {
 		return steps
 	}
 	if !CanTransition(cur, to) {
-		// Multi-hop: queued → in_progress → success/failure
-		if cur == PhaseQueued && (to == PhaseSuccess || to == PhaseFailure || to == PhaseError) {
-			steps = append(steps, PhaseInProgress)
-			cur = PhaseInProgress
-		}
+		cur, steps = insertInProgressHop(cur, to, steps)
 		if cur == to {
 			return steps
 		}
@@ -372,8 +386,24 @@ func transitionSteps(from, to Phase) []Phase {
 			return nil
 		}
 	}
-	steps = append(steps, to)
-	return steps
+	return append(steps, to)
+}
+
+// canCatchUp reports whether from→to is a direct transition or a permitted
+// multi-hop catch-up from empty/queued/in_progress.
+func canCatchUp(from, to Phase) bool {
+	if CanTransition(from, to) || (from == "" && to != "") {
+		return true
+	}
+	return from == PhaseQueued || from == PhaseInProgress
+}
+
+// insertInProgressHop inserts in_progress when jumping from queued to a terminal phase.
+func insertInProgressHop(cur, to Phase, steps []Phase) (Phase, []Phase) {
+	if cur == PhaseQueued && (to == PhaseSuccess || to == PhaseFailure || to == PhaseError) {
+		return PhaseInProgress, append(steps, PhaseInProgress)
+	}
+	return cur, steps
 }
 
 func (r *Reporter) resolveImage(ctx context.Context, img WorkloadImage) (metadata.Resolved, string, error) {
@@ -705,7 +735,6 @@ func (r *Reporter) logTransition(
 	resolved metadata.Resolved,
 	deploymentID int64,
 	prev, next Phase,
-	reason string,
 	start time.Time,
 ) {
 	r.log.Info("deployment state transition",
@@ -722,7 +751,7 @@ func (r *Reporter) logTransition(
 		"source_name", in.SourceName,
 		"deployment_name", resolved.DeploymentName,
 		"duration", time.Since(start).String(),
-		"reason", reason,
+		"reason", in.Reason,
 		"image", img.Image,
 		"workload_kind", img.Kind,
 		"workload_name", img.Name,

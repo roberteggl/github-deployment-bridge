@@ -19,7 +19,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
-permissions: read-all
+permissions:
+  contents: read
+  actions: read
+  # Job elevates security-events + id-token for SARIF upload / OIDC.
+  # Keep workflow-level permissions read-only (Scorecard publish_results).
 
 jobs:
   analysis:
