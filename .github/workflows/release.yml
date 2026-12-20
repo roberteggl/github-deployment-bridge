@@ -417,7 +417,7 @@ jobs:
       # Artifact Hub OCI repo metadata (ownership claim / verified publisher).
       # https://artifacthub.io/docs/topics/repositories/helm-charts/#oci-support
       - name: Set up ORAS
-        uses: oras-project/setup-oras@ac735097e22fe643015b0d19645f7c9a69942128 # v2.0.4
+        uses: oras-project/setup-oras@7aaaa39a92a58d993bf61fb110ec1fe52ce4b965 # v2.0.5
 
       - name: Push Artifact Hub repository metadata
         run: |
@@ -473,7 +473,7 @@ jobs:
           } > RELEASE_BODY.md
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           tag_name: ${{ github.ref_name }}
           name: ${{ github.ref_name }}
