@@ -12,7 +12,7 @@
     "@rspress/core": "2.2.0",
     "@types/node": "26.6.11",
     "rspress-plugin-mermaid": "2.0.0",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   },
   "engines": {
     "node": ">=26.5.1"
